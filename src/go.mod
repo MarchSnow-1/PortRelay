@@ -1,6 +1,6 @@
 module github.com/MarchSnow-1/PortRelay
 
-go 1.27.3
+go 1.27.4
 
 require (
 	github.com/donnie4w/go-logger v0.28.0
