@@ -1,6 +1,6 @@
 {
   "name": "portrelay",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "scripts": {
     "version": "auto-changelog -p --commit-limit false --append-git-tag \"--merged HEAD\" && git add CHANGELOG.md"
   },
