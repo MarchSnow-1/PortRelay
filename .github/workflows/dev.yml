@@ -64,6 +64,46 @@ jobs:
         with:
           go-version-file: src/go.mod
 
+      # 检查类步骤显式声明 bash：Windows 运行器的默认 shell 是 PowerShell，而这几步写的是 bash 语法
+      # The check steps declare bash explicitly: the default shell of a Windows runner is PowerShell while these steps are written in bash syntax
+      - name: Format check
+        shell: bash
+        working-directory: src
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt reported unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        shell: bash
+        working-directory: src
+        run: go vet ./...
+
+      - name: Test
+        shell: bash
+        working-directory: src
+        run: go test ./...
+
+      # 竞态检测需要 CGO 与 C 工具链，Windows/macOS 运行器不保证具备，故只在 Linux 上执行
+      # Race detection needs CGO and a C toolchain, which Windows/macOS runners do not guarantee, so it runs on Linux only
+      - name: Test (race)
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: src
+        run: go test -race ./...
+
+      # 漏洞门禁：govulncheck 按 OSV 数据库核对实际调用到的符号，命中即以非零退出码阻断构建
+      # 版本固定到 v1.9.0，因为 @latest 会让同一次构建在不同日子得到不同结论，失败时无法复现
+      # The vulnerability gate: govulncheck matches the symbols the build actually calls against the OSV database, and a hit exits non-zero so no artifact is produced
+      # The version is pinned to v1.9.0, because @latest would let the same build conclude differently on different days and leave a failure unreproducible
+      - name: govulncheck
+        shell: bash
+        working-directory: src
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
       - name: Compute version
         id: version
         shell: bash
