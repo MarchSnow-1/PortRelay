@@ -161,6 +161,18 @@ func runClient(cfg *config.Config, sigCh chan os.Signal) {
 					errCh <- fmt.Errorf("direct proxy \"%s\": %w", proxy.Name, err)
 				}
 			}()
+		} else if proxy.Type == "http" {
+			if cfg.Mode != "client" {
+				logger.Warn("Skipping http proxy \"", proxy.Name, "\" in non-client mode")
+				continue
+			}
+			hc := client.NewHTTPClient(proxy)
+			clients = append(clients, hc)
+			go func() {
+				if err := hc.Start(); err != nil {
+					errCh <- fmt.Errorf("http proxy \"%s\": %w", proxy.Name, err)
+				}
+			}()
 		} else if proxy.Type == "tunnel" {
 			if cfg.Mode == "client" {
 				tc := client.NewTunnelClient(proxy)

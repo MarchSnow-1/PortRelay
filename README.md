@@ -26,6 +26,7 @@ PortRelay is a lightweight network tool written in Go, supporting:
 - **UDP-over-TCP tunneling** — Encapsulate UDP traffic inside TCP connections, ideal for restricted networks that only allow TCP (e.g. cloud servers, corporate intranets)
 - **TCP-over-UDP tunneling** — Encapsulate TCP traffic inside UDP with KCP protocol for lower latency, suitable for latency-sensitive scenarios (e.g. gaming, real-time communication)
 - **IPv4 ↔ IPv6 bridging** — Fixed port forwarding between address families, enabling IPv6-only machines to reach IPv4 services, or deploying IPv4-dependent applications in IPv6-only environments
+- **HTTP(S) reverse proxy** — Standalone client rules that optionally terminate inbound HTTPS with custom certificates and stream requests to an upstream HTTP(S) origin
 - **Flexible deployment** — Client and server can run separately, or the client can run standalone
 
 ## Quick Start (Release Binary)
@@ -209,12 +210,66 @@ No server required. Fixed IPv4 ↔ IPv6 port forwarding.
 - `protocol: "all"` — forwards both TCP+UDP on a single port, traffic does not interfere
 - No authentication, no protocol encapsulation, no server dependency — the client runs standalone
 
+### Client — HTTP(S) Reverse Proxy
+
+> [!WARNING]
+> Remove comments before using this config file.
+
+No server required. One `http` rule listens on a single address and reverse-proxies every request to one upstream URL.
+
+```json
+{
+  "name": "Reverse Proxy Client",
+  "mode": "client",
+  "check_update": true, // Check for updates on startup, omit or false to disable
+  "log_level": "info", // Log level: "debug" / "info" / "warn" / "error" / "fatal"
+  "proxies": [
+    {
+      "name": "example-site", // Rule name
+      "type": "http", // HTTP(S) reverse proxy mode
+      "listen": "0.0.0.0:443", // Local listen address
+      "target": "https://origin.example.com:8443", // Upstream base URL
+      "cert_file": "certs/example.com.crt", // Inbound certificate, optional
+      "key_file": "certs/example.com.key", // Inbound private key, required with cert_file
+      "ca_file": "certs/origin-ca.crt", // Extra CA for upstream HTTPS, optional
+      "host": "origin.example.com" // Host header override, optional
+    }
+  ]
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `check_update` | bool | no | Check for new version on startup. Default `false` |
+| `log_level` | string | no | Log level: `"debug"` / `"info"` / `"warn"` / `"error"` / `"fatal"`. Default `"info"`. Shows filename and line number when set to `"debug"` |
+| `name` | string | yes | Rule name |
+| `type` | string | yes | `"http"` |
+| `listen` | string | yes | Local listen address `ip:port` |
+| `target` | string | yes | Absolute upstream URL, `http://` or `https://`; its path is used as a base path |
+| `cert_file` | string | no | PEM certificate (including intermediates) for inbound HTTPS; must be set together with `key_file` |
+| `key_file` | string | no | PEM private key for inbound HTTPS; must be set together with `cert_file` |
+| `ca_file` | string | no | Extra PEM CA certificates trusted for an HTTPS `target`, added to the system roots; only valid with an `https://` target |
+| `host` | string | no | Overrides the `Host` header sent upstream; when omitted, the original `Host` is preserved |
+
+**How it works**:
+
+- Without `cert_file` and `key_file`, the rule listens for plain HTTP; with both configured, it listens for HTTPS
+- Request and response bodies are streamed instead of buffered as a whole, so SSE and WebSocket pass through; responses are not cached
+- The `target` path is joined with the incoming request path as a base path; method, query, headers and status code are preserved, with standard hop-by-hop header handling
+- `Host` defaults to the original client value and can be overridden with `host`
+- `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are rewritten from the actual connection, so values sent by the client are not trusted
+- Upstream HTTPS is verified against the system roots plus `ca_file`; skipping certificate verification is not supported
+- Upstream TLS SNI and certificate hostname verification use the hostname from `target`, independently of the `host` override
+- Inbound certificates and the upstream CA file are loaded at startup, so restart the client after rotating them; relative paths are resolved from the process working directory
+- TLS 1.2 or newer is required for both inbound and upstream connections
+- The rule runs only in client mode and can be combined with tunnel and direct rules
+
 ### Mixed Mode
 
 > [!WARNING]
 > Remove comments before using this config file.
 
-A single client config can combine tunnel and direct rules; each runs independently:
+A single client config can combine tunnel, direct and http rules; each runs independently:
 
 ```json
 {
@@ -246,7 +301,7 @@ A single client config can combine tunnel and direct rules; each runs independen
 **How it works**:
 
 - Each rule starts its own listeners and services independently
-- Tunnel rules operate in tunnel mode (requires server), direct rules operate in forwarding mode (standalone)
+- Tunnel rules operate in tunnel mode (requires server), direct rules operate in forwarding mode (standalone), and http rules operate as standalone reverse proxies
 - They do not interfere with each other
 
 ### Address Format

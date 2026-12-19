@@ -26,6 +26,7 @@ PortRelay 是一个 Go 语言编写的轻量级网络工具, 支持:
 - **UDP-over-TCP 隧道** — 将 UDP 流量封装在 TCP 连接中传输, 适用于仅开放 TCP 的受限网络（如部分云服务器、企业内网）
 - **TCP-over-UDP 隧道** — 将 TCP 流量封装在 UDP 中传输, 借助 KCP 协议降低延迟, 适用于对延迟敏感的场景（如游戏、实时通信）
 - **IPv4 ↔ IPv6 桥接** — 在两个地址族之间做固定端口转发, 适用于纯 IPv6 机器访问 IPv4 服务, 或 IPv6-only 环境部署需要 IPV4 传输数据的程序等场景
+- **HTTP(S) 反向代理** — 客户端独立监听 HTTP/HTTPS, 可选使用自定义证书终止入口 TLS, 并将请求流式转发到上游 HTTP(S) 源站
 - **灵活部署** — 客户端与服务端分离部署, 客户端也可脱离服务端独立运行
 
 ## 快速开始（使用 Release 二进制）
@@ -209,12 +210,66 @@ PortRelay 支持三种配置传入方式（优先级从高到低）:
 - `protocol: "all"` — 同一端口同时转发 TCP+UDP, 两端互不干扰
 - 此模式无认证、无协议封装, 不依赖服务端, 客户端可单独运行
 
+### 客户端 — HTTP(S) 反向代理
+
+> [!WARNING]
+> 如需复制配置文件, 请删除注释
+
+无需服务端, 单条 `http` 规则监听一个地址, 将全部请求反向代理到一个上游 URL
+
+```json
+{
+  "name": "反向代理客户端",
+  "mode": "client",
+  "check_update": true, // 启动时检查新版本, 不填或 false 则不检查
+  "log_level": "info", // 日志级别: "debug" / "info" / "warn" / "error" / "fatal"
+  "proxies": [
+    {
+      "name": "example-site", // 规则名称
+      "type": "http", // HTTP(S) 反向代理模式
+      "listen": "0.0.0.0:443", // 本地监听地址
+      "target": "https://origin.example.com:8443", // 上游基础 URL
+      "cert_file": "certs/example.com.crt", // 入口证书, 可选
+      "key_file": "certs/example.com.key", // 入口私钥, 与 cert_file 成对配置
+      "ca_file": "certs/origin-ca.crt", // 回源 HTTPS 额外信任的 CA, 可选
+      "host": "origin.example.com" // 发往源站的 Host 头, 可选
+    }
+  ]
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `check_update` | bool | 否 | 启动时检查是否有新版本可用, 默认 `false` |
+| `log_level` | string | 否 | 日志级别: `"debug"` / `"info"` / `"warn"` / `"error"` / `"fatal"`, 默认 `"info"`, `"debug"` 时显示文件名和行号 |
+| `name` | string | 是 | 规则名称 |
+| `type` | string | 是 | `"http"` |
+| `listen` | string | 是 | 本地监听地址 `ip:port` |
+| `target` | string | 是 | 上游 URL, 必须是以 `http://` 或 `https://` 开头的绝对地址; 其路径会作为基础路径 |
+| `cert_file` | string | 否 | 入口 HTTPS 使用的 PEM 证书（含中间证书）, 必须与 `key_file` 同时配置 |
+| `key_file` | string | 否 | 入口 HTTPS 使用的 PEM 私钥, 必须与 `cert_file` 同时配置 |
+| `ca_file` | string | 否 | 回源 HTTPS 额外信任的 PEM CA 证书, 会追加到系统根证书; 仅 `target` 为 `https://` 时可用 |
+| `host` | string | 否 | 覆盖发往源站的 `Host` 请求头; 不填时保留客户端原始 `Host` |
+
+**行为说明**:
+
+- 未配置 `cert_file` 和 `key_file` 时监听 HTTP; 两者都配置时监听 HTTPS
+- 请求体与响应体按流式转发, 不做整体缓存, SSE 与 WebSocket 可透传; 不提供响应缓存
+- `target` 的路径会作为基础路径与请求路径拼接; 保留请求方法、查询参数、请求头与状态码, 逐跳头按标准代理规则处理
+- `Host` 默认保留客户端原始值, 可用 `host` 覆盖
+- `X-Forwarded-For`、`X-Forwarded-Host`、`X-Forwarded-Proto` 按实际连接重写, 不信任客户端传入的同名头
+- 回源 HTTPS 使用系统根证书加 `ca_file` 校验源站, 不提供跳过证书校验的选项
+- 回源 TLS 的 SNI 与证书主机名校验使用 `target` 中的主机名, 不受 `host` 覆盖影响
+- 入口证书与回源 CA 在启动时加载, 轮换文件后需重启客户端; 相对路径按进程工作目录解析
+- 入口与回源 TLS 的最低版本均为 1.2
+- 该规则仅在客户端运行, 可与 tunnel、direct 规则混合使用
+
 ### 混合模式
 
 > [!WARNING]
 > 如需复制配置文件, 请删除注释
 
-同一客户端可同时包含隧道和独立模式规则, 各规则独立运行互不干扰: 
+同一客户端可同时包含隧道、独立模式和 HTTP 反向代理规则, 各规则独立运行互不干扰:
 
 ```json
 {
@@ -246,7 +301,7 @@ PortRelay 支持三种配置传入方式（优先级从高到低）:
 **行为说明**:
 
 - 每条规则独立启动各自的监听和服务, 互不影响
-- 隧道规则按隧道模式运行（需服务端）, 独立规则按直接转发模式运行（无需服务端）
+- 隧道规则按隧道模式运行（需服务端）, 独立规则按直接转发模式运行（无需服务端）, http 规则按独立反向代理模式运行
 
 ### 地址格式
 

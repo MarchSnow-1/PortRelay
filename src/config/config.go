@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 type Config struct {
@@ -48,6 +50,12 @@ type Proxy struct {
 	Protocol string `json:"protocol,omitempty"`
 	Listen   string `json:"listen,omitempty"`
 	Target   string `json:"target,omitempty"`
+	// 客户端 HTTP 反向代理字段
+	// Client HTTP reverse proxy fields
+	CertFile string `json:"cert_file,omitempty"`
+	KeyFile  string `json:"key_file,omitempty"`
+	CAFile   string `json:"ca_file,omitempty"`
+	Host     string `json:"host,omitempty"`
 }
 
 type LoadMode int
@@ -61,7 +69,7 @@ const (
 var (
 	ErrInvalidMode        = errors.New("mode must be 'client' or 'server'")
 	ErrEmptyProxies       = errors.New("proxies must not be empty")
-	ErrInvalidProxyType   = errors.New("proxy type must be 'tunnel' or 'direct'")
+	ErrInvalidProxyType   = errors.New("proxy type must be 'tunnel', 'direct', or 'http'")
 	ErrMissingListenPort  = errors.New("server mode requires listen_port")
 	ErrInvalidListenProto = errors.New("listen_protocol must be 'tcp', 'udp', or 'all'")
 	ErrMissingTunnelName  = errors.New("tunnel proxy requires a name")
@@ -144,7 +152,7 @@ func (c *Config) Validate() error {
 }
 
 func (p *Proxy) Validate(mode string) error {
-	if p.Type != "tunnel" && p.Type != "direct" {
+	if p.Type != "tunnel" && p.Type != "direct" && p.Type != "http" {
 		return ErrInvalidProxyType
 	}
 
@@ -197,6 +205,35 @@ func (p *Proxy) Validate(mode string) error {
 		}
 		if p.Target == "" {
 			return errors.New("direct proxy requires target address")
+		}
+	}
+
+	if p.Type == "http" {
+		if mode == "server" {
+			return errors.New("http proxy is only valid in client mode")
+		}
+		if p.Name == "" {
+			return errors.New("http proxy requires a name")
+		}
+		if p.Listen == "" {
+			return errors.New("http proxy requires listen address")
+		}
+		if p.Target == "" {
+			return errors.New("http proxy requires target URL")
+		}
+		if (p.CertFile == "") != (p.KeyFile == "") {
+			return errors.New("http proxy requires cert_file and key_file together")
+		}
+		target, err := url.Parse(p.Target)
+		if err != nil || target.Host == "" {
+			return errors.New("http proxy target must be an absolute http:// or https:// URL")
+		}
+		scheme := strings.ToLower(target.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return errors.New("http proxy target must be an absolute http:// or https:// URL")
+		}
+		if p.CAFile != "" && scheme != "https" {
+			return errors.New("http proxy ca_file requires an https target")
 		}
 	}
 
