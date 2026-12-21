@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type Config struct {
@@ -25,12 +26,14 @@ type Config struct {
 }
 
 const (
-	DefaultMaxFrameSize   = 32768
-	MinMaxFrameSize       = 1024
-	MaxMaxFrameSize       = 65535
-	DefaultMaxConnections = 1000
-	MinMaxConnections     = 1
-	MaxMaxConnections     = 100000
+	DefaultMaxFrameSize       = 32768
+	MinMaxFrameSize           = 1024
+	MaxMaxFrameSize           = 65535
+	DefaultMaxConnections     = 1000
+	MinMaxConnections         = 1
+	MaxMaxConnections         = 100000
+	DefaultCertReloadInterval = time.Hour
+	MinCertReloadInterval     = time.Second
 )
 
 type Proxy struct {
@@ -52,10 +55,11 @@ type Proxy struct {
 	Target   string `json:"target,omitempty"`
 	// 客户端 HTTP 反向代理字段
 	// Client HTTP reverse proxy fields
-	CertFile string `json:"cert_file,omitempty"`
-	KeyFile  string `json:"key_file,omitempty"`
-	CAFile   string `json:"ca_file,omitempty"`
-	Host     string `json:"host,omitempty"`
+	CertFile           string `json:"cert_file,omitempty"`
+	KeyFile            string `json:"key_file,omitempty"`
+	CertReloadInterval string `json:"cert_reload_interval,omitempty"`
+	CAFile             string `json:"ca_file,omitempty"`
+	Host               string `json:"host,omitempty"`
 }
 
 type LoadMode int
@@ -76,6 +80,22 @@ var (
 	ErrEmptyTunnelPasswd  = errors.New("tunnel proxy passwd must not be empty")
 	ErrEmptyServerPasswd  = errors.New("client tunnel proxy server_passwd must not be empty")
 )
+
+// ParseCertReloadInterval 解析入口证书刷新间隔：空值使用默认值，非空值按 Go duration 解析且不得小于最小值
+// ParseCertReloadInterval parses the inbound certificate reload interval: an empty value uses the default, while a non-empty value is parsed as a Go duration and must not be smaller than the minimum
+func ParseCertReloadInterval(value string) (time.Duration, error) {
+	if value == "" {
+		return DefaultCertReloadInterval, nil
+	}
+	interval, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid cert_reload_interval %q: %w", value, err)
+	}
+	if interval < MinCertReloadInterval {
+		return 0, fmt.Errorf("cert_reload_interval must be at least %s", MinCertReloadInterval)
+	}
+	return interval, nil
+}
 
 func LoadConfig(loadMode LoadMode, value string) (*Config, error) {
 	var data []byte
@@ -223,6 +243,14 @@ func (p *Proxy) Validate(mode string) error {
 		}
 		if (p.CertFile == "") != (p.KeyFile == "") {
 			return errors.New("http proxy requires cert_file and key_file together")
+		}
+		if p.CertReloadInterval != "" {
+			if p.CertFile == "" {
+				return errors.New("http proxy cert_reload_interval requires cert_file and key_file")
+			}
+			if _, err := ParseCertReloadInterval(p.CertReloadInterval); err != nil {
+				return err
+			}
 		}
 		target, err := url.Parse(p.Target)
 		if err != nil || target.Host == "" {

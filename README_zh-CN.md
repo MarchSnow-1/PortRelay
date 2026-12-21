@@ -231,6 +231,7 @@ PortRelay 支持三种配置传入方式（优先级从高到低）:
       "target": "https://origin.example.com:8443", // 上游基础 URL
       "cert_file": "certs/example.com.crt", // 入口证书, 可选
       "key_file": "certs/example.com.key", // 入口私钥, 与 cert_file 成对配置
+      "cert_reload_interval": "1h", // 入口证书刷新间隔, 可选, 默认 1h
       "ca_file": "certs/origin-ca.crt", // 回源 HTTPS 额外信任的 CA, 可选
       "host": "origin.example.com" // 发往源站的 Host 头, 可选
     }
@@ -248,6 +249,7 @@ PortRelay 支持三种配置传入方式（优先级从高到低）:
 | `target` | string | 是 | 上游 URL, 必须是以 `http://` 或 `https://` 开头的绝对地址; 其路径会作为基础路径 |
 | `cert_file` | string | 否 | 入口 HTTPS 使用的 PEM 证书（含中间证书）, 必须与 `key_file` 同时配置 |
 | `key_file` | string | 否 | 入口 HTTPS 使用的 PEM 私钥, 必须与 `cert_file` 同时配置 |
+| `cert_reload_interval` | string | 否 | 入口证书后台刷新间隔（Go duration 格式, 如 `"30m"`）, 默认 `"1h"`, 最小 `"1s"`; 仅配置 `cert_file` 和 `key_file` 时可用 |
 | `ca_file` | string | 否 | 回源 HTTPS 额外信任的 PEM CA 证书, 会追加到系统根证书; 仅 `target` 为 `https://` 时可用 |
 | `host` | string | 否 | 覆盖发往源站的 `Host` 请求头; 不填时保留客户端原始 `Host` |
 
@@ -260,7 +262,8 @@ PortRelay 支持三种配置传入方式（优先级从高到低）:
 - `X-Forwarded-For`、`X-Forwarded-Host`、`X-Forwarded-Proto` 按实际连接重写, 不信任客户端传入的同名头
 - 回源 HTTPS 使用系统根证书加 `ca_file` 校验源站, 不提供跳过证书校验的选项
 - 回源 TLS 的 SNI 与证书主机名校验使用 `target` 中的主机名, 不受 `host` 覆盖影响
-- 入口证书与回源 CA 在启动时加载, 轮换文件后需重启客户端; 相对路径按进程工作目录解析
+- 入口证书与私钥会按 `cert_reload_interval` 在后台定期刷新（默认 `1h`）; 读取失败时保留内存中的缓存证书并记录警告, 因此 ACME 更新的文件或符号链接无需重启即可生效, 但启动时仍要求首次加载成功
+- 回源 CA 文件仅在启动时加载, 修改后需重启客户端; 相对路径按进程工作目录解析
 - 入口与回源 TLS 的最低版本均为 1.2
 - 该规则仅在客户端运行, 可与 tunnel、direct 规则混合使用
 

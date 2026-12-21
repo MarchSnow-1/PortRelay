@@ -231,6 +231,7 @@ No server required. One `http` rule listens on a single address and reverse-prox
       "target": "https://origin.example.com:8443", // Upstream base URL
       "cert_file": "certs/example.com.crt", // Inbound certificate, optional
       "key_file": "certs/example.com.key", // Inbound private key, required with cert_file
+      "cert_reload_interval": "1h", // Inbound certificate reload interval, optional, default 1h
       "ca_file": "certs/origin-ca.crt", // Extra CA for upstream HTTPS, optional
       "host": "origin.example.com" // Host header override, optional
     }
@@ -248,6 +249,7 @@ No server required. One `http` rule listens on a single address and reverse-prox
 | `target` | string | yes | Absolute upstream URL, `http://` or `https://`; its path is used as a base path |
 | `cert_file` | string | no | PEM certificate (including intermediates) for inbound HTTPS; must be set together with `key_file` |
 | `key_file` | string | no | PEM private key for inbound HTTPS; must be set together with `cert_file` |
+| `cert_reload_interval` | string | no | Go duration for reloading `cert_file` and `key_file` in the background, e.g. `"30m"`; default `"1h"`, minimum `"1s"`; only valid when `cert_file` and `key_file` are set |
 | `ca_file` | string | no | Extra PEM CA certificates trusted for an HTTPS `target`, added to the system roots; only valid with an `https://` target |
 | `host` | string | no | Overrides the `Host` header sent upstream; when omitted, the original `Host` is preserved |
 
@@ -260,7 +262,8 @@ No server required. One `http` rule listens on a single address and reverse-prox
 - `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` are rewritten from the actual connection, so values sent by the client are not trusted
 - Upstream HTTPS is verified against the system roots plus `ca_file`; skipping certificate verification is not supported
 - Upstream TLS SNI and certificate hostname verification use the hostname from `target`, independently of the `host` override
-- Inbound certificates and the upstream CA file are loaded at startup, so restart the client after rotating them; relative paths are resolved from the process working directory
+- Inbound certificate and key files are reloaded in the background every `cert_reload_interval` (default `1h`); a failed load keeps the cached certificate and logs a warning, so renewed ACME files or symlinks take effect without restarting, while startup still requires a valid initial pair
+- The upstream CA file is loaded only at startup, so restart the client after changing it; relative paths are resolved from the process working directory
 - TLS 1.2 or newer is required for both inbound and upstream connections
 - The rule runs only in client mode and can be combined with tunnel and direct rules
 

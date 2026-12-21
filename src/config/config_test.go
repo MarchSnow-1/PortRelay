@@ -6,6 +6,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateHTTPProxy(t *testing.T) {
@@ -37,6 +38,15 @@ func TestValidateHTTPProxy(t *testing.T) {
 			name:  "valid HTTPS proxy with custom certificate and CA",
 			mode:  "client",
 			proxy: validHTTPSProxy(),
+		},
+		{
+			name: "valid custom certificate reload interval",
+			mode: "client",
+			proxy: func() Proxy {
+				p := validHTTPSProxy()
+				p.CertReloadInterval = "30m"
+				return p
+			}(),
 		},
 		{
 			name: "valid HTTPS proxy without custom certificate",
@@ -97,6 +107,38 @@ func TestValidateHTTPProxy(t *testing.T) {
 			wantErr: "cert_file and key_file together",
 		},
 		{
+			name: "invalid certificate reload interval",
+			mode: "client",
+			proxy: func() Proxy {
+				p := validHTTPSProxy()
+				p.CertReloadInterval = "soon"
+				return p
+			}(),
+			wantErr: "invalid cert_reload_interval",
+		},
+		{
+			name: "certificate reload interval below minimum",
+			mode: "client",
+			proxy: func() Proxy {
+				p := validHTTPSProxy()
+				p.CertReloadInterval = "100ms"
+				return p
+			}(),
+			wantErr: "at least 1s",
+		},
+		{
+			name: "certificate reload interval without certificate",
+			mode: "client",
+			proxy: Proxy{
+				Name:               "example-site",
+				Type:               "http",
+				Listen:             ":80",
+				Target:             "http://origin.example.com",
+				CertReloadInterval: "1h",
+			},
+			wantErr: "requires cert_file and key_file",
+		},
+		{
 			name:    "relative target URL",
 			mode:    "client",
 			proxy:   Proxy{Name: "example-site", Type: "http", Listen: ":80", Target: "/relative"},
@@ -149,6 +191,62 @@ func TestValidateHTTPProxy(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("Validate() error = %q, want it to contain %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestParseCertReloadInterval(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    time.Duration
+		wantErr string
+	}{
+		{
+			name:  "empty value uses the default",
+			value: "",
+			want:  time.Hour,
+		},
+		{
+			name:  "custom duration",
+			value: "30m",
+			want:  30 * time.Minute,
+		},
+		{
+			name:  "minimum duration",
+			value: "1s",
+			want:  time.Second,
+		},
+		{
+			name:    "invalid duration",
+			value:   "soon",
+			wantErr: "invalid cert_reload_interval",
+		},
+		{
+			name:    "below minimum",
+			value:   "100ms",
+			wantErr: "at least 1s",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseCertReloadInterval(tt.value)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ParseCertReloadInterval() returned an unexpected error: %v", err)
+				}
+				if got != tt.want {
+					t.Fatalf("ParseCertReloadInterval() = %s, want %s", got, tt.want)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("ParseCertReloadInterval() returned nil, want an error containing %q", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("ParseCertReloadInterval() error = %q, want it to contain %q", err, tt.wantErr)
 			}
 		})
 	}

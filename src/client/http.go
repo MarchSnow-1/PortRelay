@@ -1,5 +1,5 @@
-// 本文件实现客户端独立的 HTTP(S) 反向代理规则：在 listen 地址接收请求并转发到 target，可选使用自定义 PEM 证书终止入口 TLS，以及使用自定义 CA 校验 HTTPS 源站
-// This file implements the standalone client HTTP(S) reverse proxy rule: requests received on listen are forwarded to target, with optional inbound TLS terminated by a custom PEM certificate and optional upstream HTTPS verification against a custom CA
+// 本文件实现客户端独立的 HTTP(S) 反向代理规则：在 listen 地址接收请求并转发到 target，可选使用自定义 PEM 证书终止入口 TLS 并定期刷新证书，以及使用自定义 CA 校验 HTTPS 源站
+// This file implements the standalone client HTTP(S) reverse proxy rule: requests received on listen are forwarded to target, with optional inbound TLS terminated by a custom PEM certificate that is refreshed periodically, and optional upstream HTTPS verification against a custom CA
 
 package client
 
@@ -51,6 +51,8 @@ func NewHTTPClient(proxy *config.Proxy) *HTTPClient {
 }
 
 func (h *HTTPClient) Start() error {
+	defer h.cancel()
+
 	target, err := url.Parse(h.proxy.Target)
 	if err != nil {
 		return fmt.Errorf("invalid target URL: %w", err)
@@ -68,15 +70,21 @@ func (h *HTTPClient) Start() error {
 		ErrorLog:          log.New(&ruleLogWriter{name: h.proxy.Name}, "", 0),
 	}
 
+	var certReloader *certificateReloader
 	if h.proxy.CertFile != "" {
-		cert, err := tls.LoadX509KeyPair(h.proxy.CertFile, h.proxy.KeyFile)
+		reloadInterval, err := config.ParseCertReloadInterval(h.proxy.CertReloadInterval)
+		if err != nil {
+			transport.CloseIdleConnections()
+			return err
+		}
+		certReloader, err = newCertificateReloader(h.proxy.Name, h.proxy.CertFile, h.proxy.KeyFile, reloadInterval)
 		if err != nil {
 			transport.CloseIdleConnections()
 			return fmt.Errorf("failed to load certificate pair (%s, %s): %w", h.proxy.CertFile, h.proxy.KeyFile, err)
 		}
 		server.TLSConfig = &tls.Config{
-			MinVersion:   tls.VersionTLS12,
-			Certificates: []tls.Certificate{cert},
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: certReloader.GetCertificate,
 		}
 	}
 
@@ -105,6 +113,10 @@ func (h *HTTPClient) Start() error {
 	}
 	h.listener = listener
 	h.mu.Unlock()
+
+	if certReloader != nil {
+		go certReloader.Run(h.ctx)
+	}
 
 	scheme := "http"
 	if server.TLSConfig != nil {
@@ -200,6 +212,67 @@ func newUpstreamTransport(caFile string) (*http.Transport, error) {
 		ExpectContinueTimeout: time.Second,
 		TLSClientConfig:       tlsConfig,
 	}, nil
+}
+
+// certificateReloader 缓存入口证书并在后台按间隔重新加载，读取失败时保留缓存
+// certificateReloader caches the inbound certificate and reloads it in the background at a fixed interval, keeping the cached pair when a reload fails
+type certificateReloader struct {
+	name     string
+	certFile string
+	keyFile  string
+	interval time.Duration
+
+	mu   sync.RWMutex
+	cert *tls.Certificate
+}
+
+func newCertificateReloader(name, certFile, keyFile string, interval time.Duration) (*certificateReloader, error) {
+	if interval <= 0 {
+		return nil, errors.New("certificate reload interval must be positive")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, err
+	}
+	return &certificateReloader{
+		name:     name,
+		certFile: certFile,
+		keyFile:  keyFile,
+		interval: interval,
+		cert:     &cert,
+	}, nil
+}
+
+func (r *certificateReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.cert, nil
+}
+
+func (r *certificateReloader) Run(ctx context.Context) {
+	ticker := time.NewTicker(r.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := r.reload(); err != nil {
+				logger.Warn("[\"", r.name, "\"] Failed to reload TLS certificate, keeping the cached certificate: ", err)
+			}
+		}
+	}
+}
+
+func (r *certificateReloader) reload() error {
+	cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.cert = &cert
+	r.mu.Unlock()
+	return nil
 }
 
 type ruleLogWriter struct {

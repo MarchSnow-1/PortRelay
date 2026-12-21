@@ -5,6 +5,7 @@ package client
 
 import (
 	"bufio"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -172,7 +173,13 @@ func TestHTTPClientTLSAndCustomCA(t *testing.T) {
 		KeyFile:  keyFile,
 		CAFile:   caFile,
 	}
-	_, addr := startTestHTTPClient(t, proxy)
+	httpProxy, addr := startTestHTTPClient(t, proxy)
+	httpProxy.mu.Lock()
+	tlsConfig := httpProxy.server.TLSConfig
+	httpProxy.mu.Unlock()
+	if tlsConfig == nil || tlsConfig.GetCertificate == nil {
+		t.Fatal("HTTPS listener does not use the certificate reloader")
+	}
 
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(inboundCA.pem()) {
@@ -201,6 +208,113 @@ func TestHTTPClientTLSAndCustomCA(t *testing.T) {
 	}
 	if string(body) != "ok from upstream" {
 		t.Fatalf("response body = %q, want %q", body, "ok from upstream")
+	}
+}
+
+func TestCertificateReloaderReloadsAndKeepsCachedCertificate(t *testing.T) {
+	ca := newTestCA(t)
+	dir := t.TempDir()
+	_, certPEM, keyPEM := ca.issueServerCert(t, []string{"example.com"}, []net.IP{net.ParseIP("127.0.0.1")})
+	certFile := writeTestFile(t, dir, "example.com.crt", certPEM)
+	keyFile := writeTestFile(t, dir, "example.com.key", keyPEM)
+
+	reloader, err := newCertificateReloader("example-site", certFile, keyFile, time.Hour)
+	if err != nil {
+		t.Fatalf("newCertificateReloader() failed: %v", err)
+	}
+	initial, err := reloader.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("GetCertificate() failed: %v", err)
+	}
+	initialSerial := certificateSerial(t, initial)
+
+	_, nextCertPEM, nextKeyPEM := ca.issueServerCert(t, []string{"example.com"}, []net.IP{net.ParseIP("127.0.0.1")})
+	writeTestFile(t, dir, "example.com.crt", nextCertPEM)
+	writeTestFile(t, dir, "example.com.key", nextKeyPEM)
+	if err := reloader.reload(); err != nil {
+		t.Fatalf("reload() failed for a new valid certificate: %v", err)
+	}
+	reloaded, err := reloader.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("GetCertificate() after reload failed: %v", err)
+	}
+	reloadedSerial := certificateSerial(t, reloaded)
+	if reloadedSerial.Cmp(initialSerial) == 0 {
+		t.Fatal("reload() did not replace the cached certificate")
+	}
+
+	writeTestFile(t, dir, "example.com.crt", []byte("not a certificate"))
+	if err := reloader.reload(); err == nil {
+		t.Fatal("reload() returned nil for an invalid certificate")
+	}
+	cached, err := reloader.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("GetCertificate() after a failed reload failed: %v", err)
+	}
+	if certificateSerial(t, cached).Cmp(reloadedSerial) != 0 {
+		t.Fatal("a failed reload did not keep the cached certificate")
+	}
+
+	_, finalCertPEM, finalKeyPEM := ca.issueServerCert(t, []string{"example.com"}, []net.IP{net.ParseIP("127.0.0.1")})
+	writeTestFile(t, dir, "example.com.crt", finalCertPEM)
+	writeTestFile(t, dir, "example.com.key", finalKeyPEM)
+	if err := reloader.reload(); err != nil {
+		t.Fatalf("reload() after recovery failed: %v", err)
+	}
+	recovered, err := reloader.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("GetCertificate() after recovery failed: %v", err)
+	}
+	if certificateSerial(t, recovered).Cmp(reloadedSerial) == 0 {
+		t.Fatal("reload() did not replace the certificate after recovery")
+	}
+}
+
+func TestCertificateReloaderRun(t *testing.T) {
+	ca := newTestCA(t)
+	dir := t.TempDir()
+	_, certPEM, keyPEM := ca.issueServerCert(t, []string{"example.com"}, []net.IP{net.ParseIP("127.0.0.1")})
+	certFile := writeTestFile(t, dir, "example.com.crt", certPEM)
+	keyFile := writeTestFile(t, dir, "example.com.key", keyPEM)
+
+	reloader, err := newCertificateReloader("example-site", certFile, keyFile, 10*time.Millisecond)
+	if err != nil {
+		t.Fatalf("newCertificateReloader() failed: %v", err)
+	}
+	initial, err := reloader.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("GetCertificate() failed: %v", err)
+	}
+	initialSerial := certificateSerial(t, initial)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		reloader.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	_, nextCertPEM, nextKeyPEM := ca.issueServerCert(t, []string{"example.com"}, []net.IP{net.ParseIP("127.0.0.1")})
+	writeTestFile(t, dir, "example.com.crt", nextCertPEM)
+	writeTestFile(t, dir, "example.com.key", nextKeyPEM)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		current, err := reloader.GetCertificate(nil)
+		if err != nil {
+			t.Fatalf("GetCertificate() failed: %v", err)
+		}
+		if certificateSerial(t, current).Cmp(initialSerial) != 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("periodic certificate reload did not happen in time")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -320,6 +434,18 @@ func (ca *testCA) issueServerCert(t *testing.T, dnsNames []string, ips []net.IP)
 		t.Fatalf("loading issued key pair failed: %v", err)
 	}
 	return tlsCert, certPEM, keyPEM
+}
+
+func certificateSerial(t *testing.T, cert *tls.Certificate) *big.Int {
+	t.Helper()
+	if cert == nil || len(cert.Certificate) == 0 {
+		t.Fatal("certificate has no DER data")
+	}
+	parsed, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatalf("parsing certificate failed: %v", err)
+	}
+	return parsed.SerialNumber
 }
 
 func writeTestFile(t *testing.T, dir, name string, data []byte) string {
