@@ -90,15 +90,15 @@ PortRelay supports three config loading modes (priority high to low):
 | `listen_port` | string | yes | Single port for both TCP and UDP |
 | `listen_protocol` | string | yes | Transport protocol to listen on: `"tcp"` / `"udp"` / `"all"` |
 | `max_frame_size` | int | no | Maximum frame payload size in bytes. Default `32768` (32KB). Range: 1024-65535. **Both server and client must use the same value.** |
-
-> [!NOTE]
-> `max_frame_size` also applies to UDP datagrams: a single UDP datagram larger than this limit is dropped (UDP datagrams cannot be split). TCP streams are transparently chunked into multiple frames.
 | `max_connections` | int | no | Maximum concurrent connections (server only). Default `1000`. Includes TCP, UDP, and KCP connections. Idle connections are automatically cleaned up after 10 minutes. |
 | `proxies[].name` | string | yes | Tunnel name (client must match) |
 | `proxies[].type` | string | yes | `"tunnel"` |
 | `proxies[].service_target` | string | yes | Forward target `ip:port` |
 | `proxies[].allow_protocol` | string | yes | Inner protocol: `"tcp"` / `"udp"` / `"all"` |
 | `proxies[].passwd` | string | yes | Per-tunnel password (required) |
+
+> [!NOTE]
+> `max_frame_size` also applies to UDP datagrams: a single UDP datagram larger than this limit is dropped (UDP datagrams cannot be split). TCP streams are transparently chunked into multiple frames.
 
 **Authentication order**: tunnel password → global `admin_passwd` (if set). First match wins.
 

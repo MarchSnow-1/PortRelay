@@ -90,15 +90,15 @@ PortRelay 支持三种配置传入方式（优先级从高到低）:
 | `listen_port` | string | 是 | 统一入口端口, 同时监听 TCP 和 UDP |
 | `listen_protocol` | string | 是 | 服务端监听的传输协议: `"tcp"` / `"udp"` / `"all"` |
 | `max_frame_size` | int | 否 | 最大帧载荷大小(字节), 默认 `32768`(32KB), 范围: 1024-65535, **服务端和客户端必须使用相同的值** |
-
-> [!NOTE]
-> `max_frame_size` 同样适用于 UDP 数据报：超过该限制的单个 UDP 数据报会被丢弃 (UDP 数据报无法拆分), TCP 流会被透明地拆分为多个帧
 | `max_connections` | int | 否 | 最大并发连接数 (仅服务端), 默认 `1000`, 包括 TCP、UDP 和 KCP 连接, 空闲连接会在 10 分钟后自动清理 |
 | `proxies[].name` | string | 是 | 隧道名称 (客户端需匹配) |
 | `proxies[].type` | string | 是 | `"tunnel"` |
 | `proxies[].service_target` | string | 是 | 转发到的目标 `ip:port` |
 | `proxies[].allow_protocol` | string | 是 | 内层协议: `"tcp"` / `"udp"` / `"all"` |
 | `proxies[].passwd` | string | 是 | 隧道专属密码（不可为空） |
+
+> [!NOTE]
+> `max_frame_size` 同样适用于 UDP 数据报：超过该限制的单个 UDP 数据报会被丢弃 (UDP 数据报无法拆分), TCP 流会被透明地拆分为多个帧
 
 **认证顺序**: 先比对隧道密码 → 再比对全局 `admin_passwd`
 
