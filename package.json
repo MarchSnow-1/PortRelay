@@ -1,6 +1,6 @@
 {
   "name": "portrelay",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "scripts": {
     "vet": "go -C src vet ./...",
     "test": "go -C src test ./...",
