@@ -5,8 +5,9 @@
     "vet": "go -C src vet ./...",
     "test": "go -C src test ./...",
     "vulncheck": "go -C src run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...",
-    "check": "npm run vet && npm run test && npm run vulncheck",
-    "version": "auto-changelog -p --commit-limit false --append-git-tag \"--merged HEAD\" && git add CHANGELOG.md"
+    "check": "npm run fmt && npm run vet && npm run test && npm run vulncheck",
+    "version": "auto-changelog -p --commit-limit false --append-git-tag \"--merged HEAD\" && git add CHANGELOG.md",
+    "fmt": "gofmt -w src"
   },
   "keywords": [],
   "author": "MarchSnow",
