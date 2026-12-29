@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"sync"
 )
 
 const (
@@ -77,16 +78,40 @@ type CloseFrame struct {
 
 func EncodeFrame(f *Frame) []byte {
 	buf := make([]byte, HeaderSize+len(f.Payload))
+	encodeInto(buf, f)
+	return buf
+}
+
+func encodeInto(buf []byte, f *Frame) {
 	buf[0] = Magic
 	buf[1] = f.Type
 	binary.BigEndian.PutUint16(buf[2:4], uint16(len(f.Payload)))
 	copy(buf[HeaderSize:], f.Payload)
-	return buf
 }
 
+var writeBuffers = sync.Pool{New: func() any { return new([]byte) }}
+
 func WriteFrame(w io.Writer, f *Frame) error {
-	_, err := w.Write(EncodeFrame(f))
-	return err
+	if len(f.Payload) > MaxFramePayloadSize || len(f.Payload) > int(^uint16(0)) {
+		return fmt.Errorf("frame payload size %d exceeds limit %d", len(f.Payload), MaxFramePayloadSize)
+	}
+	// A writer must not retain the slice after Write returns.
+	p := writeBuffers.Get().(*[]byte)
+	size := HeaderSize + len(f.Payload)
+	if cap(*p) < size {
+		*p = make([]byte, size)
+	}
+	buf := (*p)[:size]
+	encodeInto(buf, f)
+	n, err := w.Write(buf)
+	writeBuffers.Put(p)
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 func ReadFrame(r io.Reader) (*Frame, error) {
@@ -136,7 +161,7 @@ func ParseFrameFromDatagram(data []byte) (*Frame, error) {
 		return nil, fmt.Errorf("datagram payload size %d exceeds limit %d", length, MaxFramePayloadSize)
 	}
 
-	if int(HeaderSize+length) != len(data) {
+	if HeaderSize+int(length) != len(data) {
 		return nil, fmt.Errorf("datagram length mismatch: header says %d, actual payload %d", length, len(data)-HeaderSize)
 	}
 
