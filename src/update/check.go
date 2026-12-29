@@ -3,6 +3,7 @@ package update
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -53,8 +54,50 @@ func CheckForUpdate(currentVersion string) {
 	latest := strings.TrimPrefix(release.TagName, "v")
 	current := strings.TrimPrefix(currentVersion, "v")
 
-	if latest != current {
+	if isNewerVersion(latest, current) {
 		logger.Info("New version available: ", latest, " (current: ", currentVersion, ")")
 		logger.Info("Download: ", repoURL, "/releases")
 	}
+}
+
+// isNewerVersion compares dotted numeric release versions. Invalid or
+// prerelease components are treated as equal so an update check never emits a
+// misleading downgrade notification.
+func isNewerVersion(latest, current string) bool {
+	latestParts, latestOK := versionParts(latest)
+	currentParts, currentOK := versionParts(current)
+	if !latestOK || !currentOK {
+		return false
+	}
+	for len(latestParts) < len(currentParts) {
+		latestParts = append(latestParts, 0)
+	}
+	for len(currentParts) < len(latestParts) {
+		currentParts = append(currentParts, 0)
+	}
+	for i := range latestParts {
+		if latestParts[i] != currentParts[i] {
+			return latestParts[i] > currentParts[i]
+		}
+	}
+	return false
+}
+
+func versionParts(version string) ([]int, bool) {
+	if version == "" {
+		return nil, false
+	}
+	parts := strings.Split(version, ".")
+	values := make([]int, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+		value, err := strconv.Atoi(part)
+		if err != nil || value < 0 {
+			return nil, false
+		}
+		values[i] = value
+	}
+	return values, true
 }
