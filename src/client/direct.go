@@ -2,9 +2,11 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -33,17 +35,19 @@ func (d *DirectClient) Start() error {
 	logger.Info("[\"", d.proxy.Name, "\"] Starting ", d.proxy.Protocol, " forwarder: ",
 		d.proxy.Listen, " -> ", d.proxy.Target)
 
+	defer d.wg.Wait()
 	switch d.proxy.Protocol {
 	case "tcp":
 		return d.startTCP()
 	case "udp":
 		return d.startUDP()
 	case "all":
-		d.wg.Add(2)
-		go func() { defer d.wg.Done(); d.startTCP() }()
-		go func() { defer d.wg.Done(); d.startUDP() }()
-		d.wg.Wait()
-		return nil
+		results := make(chan error, 2)
+		go func() { results <- d.startTCP() }()
+		go func() { results <- d.startUDP() }()
+		first := <-results
+		d.cancel()
+		return errors.Join(first, <-results)
 	default:
 		return fmt.Errorf("unsupported protocol: %s", d.proxy.Protocol)
 	}
@@ -59,6 +63,7 @@ func (d *DirectClient) startTCP() error {
 		return fmt.Errorf("failed to listen TCP on %s: %w", d.proxy.Listen, err)
 	}
 	defer l.Close()
+	defer context.AfterFunc(d.ctx, func() { l.Close() })()
 
 	logger.Info("[\"", d.proxy.Name, "\"] TCP listener on ", d.proxy.Listen)
 
@@ -89,27 +94,37 @@ func (d *DirectClient) handleTCPConn(localConn net.Conn) {
 	defer d.wg.Done()
 	defer localConn.Close()
 
-	remoteConn, err := net.DialTimeout("tcp", d.proxy.Target, 10*time.Second)
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	remoteConn, err := dialer.DialContext(d.ctx, "tcp", d.proxy.Target)
 	if err != nil {
 		logger.Error("[\"", d.proxy.Name, "\"] Failed to connect to target ", d.proxy.Target, ": ", err)
 		return
 	}
 	defer remoteConn.Close()
 
-	ctx, cancel := context.WithCancel(d.ctx)
-	defer cancel()
+	closeBoth := func() {
+		localConn.Close()
+		remoteConn.Close()
+	}
+	defer context.AfterFunc(d.ctx, closeBoth)()
 
+	// A peer may wait for EOF before sending its response.
+	copyStream := func(dst, src net.Conn) {
+		_, err := io.Copy(dst, src)
+		if err == nil {
+			if tcp, ok := dst.(*net.TCPConn); ok && tcp.CloseWrite() == nil {
+				return
+			}
+		}
+		closeBoth()
+	}
+	done := make(chan struct{})
 	go func() {
-		io.Copy(remoteConn, localConn)
-		cancel()
+		defer close(done)
+		copyStream(remoteConn, localConn)
 	}()
-
-	go func() {
-		io.Copy(localConn, remoteConn)
-		cancel()
-	}()
-
-	<-ctx.Done()
+	copyStream(localConn, remoteConn)
+	<-done
 }
 
 func (d *DirectClient) startUDP() error {
@@ -123,6 +138,7 @@ func (d *DirectClient) startUDP() error {
 		return fmt.Errorf("failed to listen UDP on %s: %w", d.proxy.Listen, err)
 	}
 	defer conn.Close()
+	defer context.AfterFunc(d.ctx, func() { conn.Close() })()
 
 	logger.Info("[\"", d.proxy.Name, "\"] UDP listener on ", d.proxy.Listen)
 
@@ -132,7 +148,7 @@ func (d *DirectClient) startUDP() error {
 	}
 
 	// Map local client address -> remote connection
-	clients := make(map[string]*udpForwardSession)
+	clients := make(map[netip.AddrPort]*net.UDPConn)
 	var mu sync.Mutex
 
 	buf := make([]byte, 65535)
@@ -143,7 +159,7 @@ func (d *DirectClient) startUDP() error {
 		default:
 		}
 
-		n, clientAddr, err := conn.ReadFrom(buf)
+		n, clientAddr, err := conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			select {
 			case <-d.ctx.Done():
@@ -154,65 +170,46 @@ func (d *DirectClient) startUDP() error {
 			}
 		}
 
-		clientKey := clientAddr.String()
-
 		mu.Lock()
-		sess, ok := clients[clientKey]
-		if !ok {
-			remoteConn, err := net.DialUDP("udp", nil, raddr)
+		remote := clients[clientAddr]
+		if remote == nil {
+			remote, err = net.DialUDP("udp", nil, raddr)
 			if err != nil {
-				logger.Error("[\"", d.proxy.Name, "\"] Failed to dial target UDP: ", err)
 				mu.Unlock()
+				logger.Error("[", d.proxy.Name, "] Failed to dial target UDP: ", err)
 				continue
 			}
-
-			sess = &udpForwardSession{
-				remoteConn: remoteConn,
-				clientAddr: clientAddr,
-			}
-			clients[clientKey] = sess
-
+			clients[clientAddr] = remote
 			d.wg.Add(1)
-			go d.handleUDPResponses(conn, remoteConn, clientAddr, clientKey, &mu, clients)
+			go d.handleUDPResponses(conn, remote, clientAddr, &mu, clients)
 		}
 		mu.Unlock()
 
-		sess.remoteConn.Write(buf[:n])
+		if _, err := remote.Write(buf[:n]); err != nil {
+			logger.Debug("UDP write to target failed: ", err)
+		}
 	}
 }
 
-type udpForwardSession struct {
-	remoteConn *net.UDPConn
-	clientAddr net.Addr
-}
-
-func (d *DirectClient) handleUDPResponses(localConn *net.UDPConn, remoteConn *net.UDPConn, clientAddr net.Addr, clientKey string, mu *sync.Mutex, clients map[string]*udpForwardSession) {
+func (d *DirectClient) handleUDPResponses(localConn, remoteConn *net.UDPConn, clientAddr netip.AddrPort, mu *sync.Mutex, clients map[netip.AddrPort]*net.UDPConn) {
 	defer d.wg.Done()
 	defer remoteConn.Close()
+	defer context.AfterFunc(d.ctx, func() { remoteConn.Close() })()
 	defer func() {
 		mu.Lock()
-		delete(clients, clientKey)
+		delete(clients, clientAddr)
 		mu.Unlock()
 	}()
 
 	buf := make([]byte, 65535)
 	for {
-		select {
-		case <-d.ctx.Done():
-			return
-		default:
-		}
-
 		remoteConn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		n, _, err := remoteConn.ReadFrom(buf)
+		n, err := remoteConn.Read(buf)
 		if err != nil {
-			// Distinguish timeout from real errors
-			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-				logger.Debug("UDP session timeout for ", clientKey)
-			}
 			return
 		}
-
-		localConn.WriteTo(buf[:n], clientAddr)
+		if _, err := localConn.WriteToUDPAddrPort(buf[:n], clientAddr); err != nil {
+			return
+		}
 	}
 }

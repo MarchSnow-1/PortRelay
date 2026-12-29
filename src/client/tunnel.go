@@ -24,24 +24,22 @@ type TunnelClient struct {
 	udpConn *net.UDPConn
 
 	// Local TCP listener (for listen_protocol "all")
-	tcpListener net.Listener
+	tcpListener *net.TCPListener
 
 	// Transport connection to server
 	transportConn net.Conn
 	transportType byte // actual transport being used
 
 	// Session tracking: localAddr -> sessionID
-	sessions   map[string]*localSession
-	sessionsMu sync.RWMutex
+	sessions     map[string]*localSession
+	sessionsByID map[uint32]*localSession
+	sessionsMu   sync.RWMutex
 
 	// TCP session tracking: sessionID -> local TCP connection
-	tcpConns   map[uint32]net.Conn
-	tcpConnsMu sync.RWMutex
+	tcpConns map[uint32]net.Conn
 
 	// Reconnect control
 	reconnectInterval time.Duration
-	reconnecting      bool
-	reconnectMu       sync.Mutex
 }
 
 type localSession struct {
@@ -57,6 +55,7 @@ func NewTunnelClient(proxy *config.Proxy) *TunnelClient {
 		ctx:               ctx,
 		cancel:            cancel,
 		sessions:          make(map[string]*localSession),
+		sessionsByID:      make(map[uint32]*localSession),
 		tcpConns:          make(map[uint32]net.Conn),
 		reconnectInterval: 3 * time.Second,
 	}
@@ -76,6 +75,7 @@ func (c *TunnelClient) Start() error {
 			return fmt.Errorf("failed to listen UDP on %s: %w", c.proxy.ListenLocal, err)
 		}
 		c.udpConn = conn
+		defer conn.Close()
 		logger.Info("[\"", c.proxy.Name, "\"] Local UDP listener on ", c.proxy.ListenLocal)
 	}
 
@@ -84,7 +84,8 @@ func (c *TunnelClient) Start() error {
 		if err != nil {
 			return fmt.Errorf("failed to listen TCP on %s: %w", c.proxy.ListenLocal, err)
 		}
-		c.tcpListener = l
+		c.tcpListener = l.(*net.TCPListener)
+		defer l.Close()
 		logger.Info("[\"", c.proxy.Name, "\"] Local TCP listener on ", c.proxy.ListenLocal)
 	}
 
@@ -96,15 +97,6 @@ func (c *TunnelClient) Start() error {
 
 func (c *TunnelClient) Stop() {
 	c.cancel()
-	if c.transportConn != nil {
-		c.transportConn.Close()
-	}
-	if c.udpConn != nil {
-		c.udpConn.Close()
-	}
-	if c.tcpListener != nil {
-		c.tcpListener.Close()
-	}
 }
 
 func (c *TunnelClient) connectAndRelay() error {
@@ -125,10 +117,10 @@ func (c *TunnelClient) connectAndRelay() error {
 			continue
 		}
 
-		c.reconnectMu.Lock()
-		c.reconnecting = false
-		c.reconnectMu.Unlock()
-
+		// Each transport owns its workers until they have all exited.
+		ctx, cancel := context.WithCancel(c.ctx)
+		conn := c.transportConn
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
 		transportName := "TCP"
 		if c.transportType == protocol.TransportUDP {
 			transportName = "UDP"
@@ -139,22 +131,40 @@ func (c *TunnelClient) connectAndRelay() error {
 		// Start local listeners
 		if c.udpConn != nil {
 			c.wg.Add(1)
-			go c.handleLocalUDP()
+			c.udpConn.SetReadDeadline(time.Time{})
+			go c.handleLocalUDP(ctx)
 		}
 		if c.tcpListener != nil {
 			c.wg.Add(1)
-			go c.handleLocalTCP()
+			c.tcpListener.SetDeadline(time.Time{})
+			go c.handleLocalTCP(ctx)
 		}
 
 		// Read from transport and forward to local
 		c.readFromTransport()
 
-		// Connection lost - clean up for reconnect
-		logger.Warn("[\"", c.proxy.Name, "\"] Transport connection lost, reconnecting...")
-
-		c.reconnectMu.Lock()
-		c.reconnecting = true
-		c.reconnectMu.Unlock()
+		cancel()
+		stop()
+		conn.Close()
+		// Interrupt blocked reads without releasing the local port.
+		if c.udpConn != nil {
+			c.udpConn.SetReadDeadline(time.Now())
+		}
+		if c.tcpListener != nil {
+			c.tcpListener.SetDeadline(time.Now())
+		}
+		c.wg.Wait()
+		clear(c.sessions)
+		clear(c.sessionsByID)
+		if c.ctx.Err() != nil {
+			return nil
+		}
+		logger.Warn("Transport connection lost for ", c.proxy.Name, ", reconnecting...")
+		select {
+		case <-c.ctx.Done():
+			return nil
+		case <-time.After(c.reconnectInterval):
+		}
 	}
 }
 
@@ -165,8 +175,11 @@ func (c *TunnelClient) connect() error {
 
 	// Try TCP first if preferred or auto
 	if preferTCP || transportProto == "auto" {
-		conn, err := net.DialTimeout("tcp", c.proxy.ServerIP, 10*time.Second)
+		conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(c.ctx, "tcp", c.proxy.ServerIP)
 		if err == nil {
+			stop := context.AfterFunc(c.ctx, func() { conn.Close() })
+			defer stop()
+			conn.SetDeadline(time.Now().Add(10 * time.Second))
 			h := &protocol.Handshake{
 				TunnelName:     c.proxy.Name,
 				Passwd:         c.proxy.ServerPasswd,
@@ -194,6 +207,7 @@ func (c *TunnelClient) connect() error {
 			}
 
 			if ack.StatusCode == protocol.StatusOK {
+				conn.SetDeadline(time.Time{})
 				c.transportConn = conn
 				c.transportType = protocol.TransportTCP
 				return nil
@@ -213,20 +227,22 @@ tryUDP:
 		}
 
 		// Try UDP transport
-		raddr, err := net.ResolveUDPAddr("udp", c.proxy.ServerIP)
-		if err != nil {
-			return fmt.Errorf("failed to resolve UDP address: %w", err)
-		}
-
-		conn, err := net.DialUDP("udp", nil, raddr)
+		udp, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(c.ctx, "udp", c.proxy.ServerIP)
 		if err != nil {
 			return fmt.Errorf("failed to dial UDP: %w", err)
+		}
+		conn := udp.(*net.UDPConn)
+		stop := context.AfterFunc(c.ctx, func() { conn.Close() })
+		defer stop()
+		requested := protocol.TransportUDP
+		if !preferUDP {
+			requested = protocol.TransportTCP
 		}
 
 		h := &protocol.Handshake{
 			TunnelName:     c.proxy.Name,
 			Passwd:         c.proxy.ServerPasswd,
-			TransportProto: protocol.TransportUDP,
+			TransportProto: requested,
 		}
 		f := &protocol.Frame{Type: protocol.FrameHandshake, Payload: protocol.EncodeHandshake(h)}
 		if _, err := conn.Write(protocol.EncodeFrame(f)); err != nil {
@@ -248,6 +264,10 @@ tryUDP:
 			conn.Close()
 			return fmt.Errorf("failed to parse UDP handshake ack: %w", err)
 		}
+		if ackFrame.Type != protocol.FrameHandshakeAck {
+			conn.Close()
+			return fmt.Errorf("unexpected UDP handshake frame type %d", ackFrame.Type)
+		}
 		ack, err := protocol.DecodeHandshakeAck(ackFrame.Payload)
 		if err != nil {
 			conn.Close()
@@ -257,8 +277,9 @@ tryUDP:
 		if ack.StatusCode == protocol.StatusOK {
 			if ack.AcceptedProto == protocol.TransportTCP {
 				// Server wants KCP (TCP-in-UDP)
-				conn.Close()
-				return c.connectKCP()
+				c.transportConn = transport.FromUDP(conn)
+				c.transportType = protocol.TransportTCP
+				return nil
 			}
 
 			c.transportConn = conn
@@ -273,42 +294,21 @@ tryUDP:
 	return fmt.Errorf("no transport available")
 }
 
-func (c *TunnelClient) connectKCP() error {
-	logger.Info("[\"", c.proxy.Name, "\"] Establishing KCP connection (TCP-in-UDP mode)")
-
-	kcpConn, err := transport.DialKCP(c.proxy.ServerIP)
-	if err != nil {
-		return fmt.Errorf("failed to dial KCP: %w", err)
-	}
-
-	c.transportConn = kcpConn
-	c.transportType = protocol.TransportTCP
-	return nil
-}
-
-func (c *TunnelClient) handleLocalUDP() {
+func (c *TunnelClient) handleLocalUDP(ctx context.Context) {
 	defer c.wg.Done()
 
 	buf := make([]byte, 65535)
 	for {
 		n, remoteAddr, err := c.udpConn.ReadFrom(buf)
 		if err != nil {
-			select {
-			case <-c.ctx.Done():
+			if ctx.Err() != nil {
 				return
-			default:
 			}
-			c.reconnectMu.Lock()
-			reconnecting := c.reconnecting
-			c.reconnectMu.Unlock()
-			if !reconnecting {
-				logger.Error("[\"", c.proxy.Name, "\"] Local UDP read error: ", err)
-			}
+			logger.Error("Local UDP read error: ", err)
 			continue
 		}
 
-		data := make([]byte, n)
-		copy(data, buf[:n])
+		data := buf[:n]
 
 		// UDP datagrams are atomic and cannot be split; drop oversized ones
 		// locally rather than sending a frame the server will reject (which
@@ -332,12 +332,12 @@ func (c *TunnelClient) handleLocalUDP() {
 	}
 }
 
-func (c *TunnelClient) handleLocalTCP() {
+func (c *TunnelClient) handleLocalTCP(ctx context.Context) {
 	defer c.wg.Done()
 
 	for {
 		select {
-		case <-c.ctx.Done():
+		case <-ctx.Done():
 			return
 		default:
 		}
@@ -345,7 +345,7 @@ func (c *TunnelClient) handleLocalTCP() {
 		conn, err := c.tcpListener.Accept()
 		if err != nil {
 			select {
-			case <-c.ctx.Done():
+			case <-ctx.Done():
 				return
 			default:
 				logger.Error("[\"", c.proxy.Name, "\"] Local TCP accept error: ", err)
@@ -353,73 +353,44 @@ func (c *TunnelClient) handleLocalTCP() {
 			}
 		}
 
-		sessionID := c.generateUniqueSessionID()
+		c.sessionsMu.Lock()
+		sessionID := c.uniqueSessionIDInLock()
+		c.tcpConns[sessionID] = conn
+		c.sessionsMu.Unlock()
 
 		c.wg.Add(1)
-		go c.handleLocalTCPConn(conn, sessionID)
+		go c.handleLocalTCPConn(ctx, conn, sessionID)
 	}
 }
 
-// generateUniqueSessionID generates a unique SessionID avoiding collisions
-// across both tcpConns and sessions maps. Safe to call without holding any lock.
-func (c *TunnelClient) generateUniqueSessionID() uint32 {
-	c.sessionsMu.RLock()
-	defer c.sessionsMu.RUnlock()
-	return c.uniqueSessionIDInLock()
-}
-
-// uniqueSessionIDInLock generates a unique SessionID. Caller must hold
-// sessionsMu in any mode (RLock or Lock).
+// Caller must hold sessionsMu until the new session is registered.
 func (c *TunnelClient) uniqueSessionIDInLock() uint32 {
-	const maxRetries = 100
-
-	for i := 0; i < maxRetries; i++ {
-		sessionID := protocol.SecureSessionID()
-
-		// Check tcpConns (direct key lookup)
-		c.tcpConnsMu.RLock()
-		_, existsInTCP := c.tcpConns[sessionID]
-		c.tcpConnsMu.RUnlock()
-
-		if existsInTCP {
-			continue
-		}
-
-		// Check sessions (caller holds the lock; iterate values directly)
-		existsInUDP := false
-		for _, sess := range c.sessions {
-			if sess.sessionID == sessionID {
-				existsInUDP = true
-				break
-			}
-		}
-
-		if !existsInUDP {
-			return sessionID
+	for {
+		id := protocol.SecureSessionID()
+		if id != 0 && c.tcpConns[id] == nil && c.sessionsByID[id] == nil {
+			return id
 		}
 	}
-
-	// Extremely low probability fallback: use timestamp
-	logger.Warn("Failed to generate unique sessionID after ", maxRetries, " retries, using timestamp fallback")
-	return uint32(time.Now().UnixNano()&0xFFFFFFFE) | 1 // ensure non-zero
 }
 
-func (c *TunnelClient) handleLocalTCPConn(conn net.Conn, sessionID uint32) {
+func (c *TunnelClient) handleLocalTCPConn(ctx context.Context, conn net.Conn, sessionID uint32) {
 	defer c.wg.Done()
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 	defer func() {
-		c.tcpConnsMu.Lock()
+		c.sessionsMu.Lock()
+		if c.tcpConns[sessionID] != conn {
+			c.sessionsMu.Unlock()
+			return // Already closed by the peer.
+		}
 		delete(c.tcpConns, sessionID)
-		c.tcpConnsMu.Unlock()
+		c.sessionsMu.Unlock()
 
 		cf := &protocol.CloseFrame{SessionID: sessionID, Reason: protocol.CloseNormal}
 		f := &protocol.Frame{Type: protocol.FrameClose, Payload: protocol.EncodeClose(cf)}
 		c.sendToTransport(f)
 	}()
-
-	c.tcpConnsMu.Lock()
-	c.tcpConns[sessionID] = conn
-	c.tcpConnsMu.Unlock()
 
 	transportName := "TCP"
 	if c.transportType == protocol.TransportUDP {
@@ -433,7 +404,7 @@ func (c *TunnelClient) handleLocalTCPConn(conn net.Conn, sessionID uint32) {
 
 	for {
 		select {
-		case <-c.ctx.Done():
+		case <-ctx.Done():
 			return
 		default:
 		}
@@ -514,43 +485,24 @@ func (c *TunnelClient) processIncomingFrame(frame *protocol.Frame) {
 }
 
 func (c *TunnelClient) deliverToLocal(d *protocol.Data) {
-	// Check TCP sessions first
-	c.tcpConnsMu.RLock()
-	conn, ok := c.tcpConns[d.SessionID]
-	c.tcpConnsMu.RUnlock()
-	if ok {
+	c.sessionsMu.RLock()
+	conn := c.tcpConns[d.SessionID]
+	sess := c.sessionsByID[d.SessionID]
+	c.sessionsMu.RUnlock()
+	if conn != nil {
 		conn.Write(d.InnerPayload)
 		return
 	}
-
-	c.sessionsMu.RLock()
-	defer c.sessionsMu.RUnlock()
-
-	// Find session by ID
-	for _, sess := range c.sessions {
-		if sess.sessionID == d.SessionID {
-			if c.udpConn != nil {
-				c.udpConn.WriteTo(d.InnerPayload, sess.remoteAddr)
-			}
-			return
-		}
+	if sess != nil && c.udpConn != nil {
+		c.udpConn.WriteTo(d.InnerPayload, sess.remoteAddr)
 	}
 }
 
 func (c *TunnelClient) sendToTransport(f *protocol.Frame) {
-	if c.transportConn == nil {
-		return
-	}
-
-	c.reconnectMu.Lock()
-	reconnecting := c.reconnecting
-	c.reconnectMu.Unlock()
-	if reconnecting {
-		return
-	}
-
 	if c.transportType == protocol.TransportTCP {
-		protocol.WriteFrame(c.transportConn, f)
+		if err := protocol.WriteFrame(c.transportConn, f); err != nil {
+			c.transportConn.Close()
+		}
 	} else {
 		c.transportConn.Write(protocol.EncodeFrame(f))
 	}
@@ -581,6 +533,7 @@ func (c *TunnelClient) getOrCreateSession(addr net.Addr) uint32 {
 		remoteAddr: addr,
 		createdAt:  time.Now(),
 	}
+	c.sessionsByID[sessionID] = c.sessions[key]
 
 	transportName := "TCP"
 	if c.transportType == protocol.TransportUDP {
@@ -593,13 +546,17 @@ func (c *TunnelClient) getOrCreateSession(addr net.Addr) uint32 {
 }
 
 func (c *TunnelClient) removeSession(sessionID uint32) {
+	// A close frame may target either a UDP session or a local TCP stream.
+	// Closing the TCP connection unblocks its reader and prevents leaked goroutines.
 	c.sessionsMu.Lock()
-	defer c.sessionsMu.Unlock()
-
-	for key, sess := range c.sessions {
-		if sess.sessionID == sessionID {
-			delete(c.sessions, key)
-			return
-		}
+	conn := c.tcpConns[sessionID]
+	delete(c.tcpConns, sessionID)
+	if sess := c.sessionsByID[sessionID]; sess != nil {
+		delete(c.sessions, sess.remoteAddr.String())
+		delete(c.sessionsByID, sessionID)
+	}
+	c.sessionsMu.Unlock()
+	if conn != nil {
+		conn.Close()
 	}
 }
