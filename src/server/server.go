@@ -24,9 +24,6 @@ type Server struct {
 	tcpListener net.Listener
 	udpConn     net.PacketConn
 
-	serviceConns   map[string]net.Conn
-	serviceConnsMu sync.Mutex
-
 	udpClients   map[string]*udpClient
 	udpClientsMu sync.RWMutex
 
@@ -35,9 +32,6 @@ type Server struct {
 
 	pendingKCP   map[string]*pendingHandshake
 	pendingKCPMu sync.Mutex
-
-	sessions   map[uint32]*sessionState
-	sessionsMu sync.RWMutex
 
 	activeConnections int64 // atomic counter
 	maxConnections    int64 // from config
@@ -48,6 +42,7 @@ type Server struct {
 }
 
 type udpClient struct {
+	owner      *sessionOwner
 	tunnel     *config.Proxy
 	addr       net.Addr
 	createdAt  time.Time
@@ -67,7 +62,36 @@ type kcpServerSession struct {
 	cancel  context.CancelFunc
 }
 
+// Each transport reads frames serially. Service readers can retire sessions concurrently.
+type sessionOwner struct {
+	sync.Mutex
+	sessions map[uint32]*sessionState
+	closed   bool
+}
+
+func (o *sessionOwner) close() {
+	o.Lock()
+	o.closed = true
+	sessions := o.sessions
+	o.sessions = nil
+	o.Unlock()
+	for _, ss := range sessions {
+		ss.svcConn.Close()
+	}
+}
+
+func (o *sessionOwner) remove(ss *sessionState) bool {
+	o.Lock()
+	defer o.Unlock()
+	if o.sessions[ss.sessionID] != ss {
+		return false
+	}
+	delete(o.sessions, ss.sessionID)
+	return true
+}
+
 type sessionState struct {
+	owner      *sessionOwner
 	sessionID  uint32
 	tunnelName string
 	clientAddr net.Addr
@@ -92,13 +116,13 @@ func New(cfg *config.Config) *Server {
 	}
 
 	return &Server{
-		cfg:               cfg,
-		tunnels:           tunnels,
-		serviceConns:      make(map[string]net.Conn),
-		udpClients:        make(map[string]*udpClient),
-		kcpSessions:       make(map[uint32]*kcpServerSession),
-		pendingKCP:        make(map[string]*pendingHandshake),
-		sessions:          make(map[uint32]*sessionState),
+		cfg:     cfg,
+		tunnels: tunnels,
+
+		udpClients:  make(map[string]*udpClient),
+		kcpSessions: make(map[uint32]*kcpServerSession),
+		pendingKCP:  make(map[string]*pendingHandshake),
+
 		activeConnections: 0,
 		maxConnections:    maxConn,
 		ctx:               ctx,
@@ -169,13 +193,11 @@ func (s *Server) Shutdown() {
 		s.udpConn.Close()
 	}
 
-	s.sessionsMu.Lock()
-	for _, ss := range s.sessions {
-		if ss.svcConn != nil {
-			ss.svcConn.Close()
-		}
+	s.udpClientsMu.Lock()
+	for _, c := range s.udpClients {
+		c.owner.close()
 	}
-	s.sessionsMu.Unlock()
+	s.udpClientsMu.Unlock()
 
 	s.kcpSessionsMu.Lock()
 	for _, ks := range s.kcpSessions {
@@ -224,6 +246,8 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 	defer atomic.AddInt64(&s.activeConnections, -1)
 
 	defer conn.Close()
+	defer context.AfterFunc(s.ctx, func() { conn.Close() })()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 	remoteAddr := conn.RemoteAddr().String()
 	logger.Info("TCP transport connection from ", remoteAddr)
@@ -236,6 +260,7 @@ func (s *Server) handleTCPConnection(conn net.Conn) {
 
 	logger.Info("[", h.TunnelName, "] Tunnel established | from=", remoteAddr, " | transport=TCP")
 
+	conn.SetDeadline(time.Time{})
 	s.processFrames(conn, conn, h.Tunnel)
 }
 
@@ -261,8 +286,7 @@ func (s *Server) handleUDP() {
 			}
 		}
 
-		data := make([]byte, n)
-		copy(data, buf[:n])
+		data := buf[:n]
 
 		// Improved packet type detection
 		if s.isRawUDPFrame(data) {
@@ -358,39 +382,43 @@ func (s *Server) handleRawUDP(data []byte, addr net.Addr) {
 			}
 			s.pendingKCPMu.Unlock()
 			ackProto = protocol.TransportTCP
+		} else if acceptedProto == protocol.TransportUDP {
+			s.udpClientsMu.Lock()
+			old := s.udpClients[clientKey]
+			if old == nil && atomic.AddInt64(&s.activeConnections, 1) > s.maxConnections {
+				atomic.AddInt64(&s.activeConnections, -1)
+				status = protocol.StatusInternalError
+			} else {
+				if old != nil && old.tunnel == tunnel {
+					old.lastActive = time.Now()
+				} else {
+					if old != nil {
+						old.owner.close()
+					}
+					s.udpClients[clientKey] = &udpClient{owner: &sessionOwner{}, tunnel: tunnel, addr: addr, createdAt: time.Now(), lastActive: time.Now()}
+				}
+			}
+			s.udpClientsMu.Unlock()
+		} else {
+			status = protocol.StatusProtocolMismatch
 		}
 
 		ack := &protocol.HandshakeAck{
-			StatusCode:    protocol.StatusOK,
+			StatusCode:    status,
 			AcceptedProto: ackProto,
 		}
 		ackFrame := &protocol.Frame{Type: protocol.FrameHandshakeAck, Payload: protocol.EncodeHandshakeAck(ack)}
 		s.udpConn.WriteTo(protocol.EncodeFrame(ackFrame), addr)
 
+		if status != protocol.StatusOK {
+			return
+		}
 		protoName := "UDP"
 		if ackProto == protocol.TransportTCP {
 			protoName = "KCP(TCP-in-UDP)"
 		}
 		logger.Info("[", h.TunnelName, "] Handshake OK | from=", addr, " | transport=", protoName)
 
-		if acceptedProto == protocol.TransportUDP || acceptedProto == protocol.TransportAuto {
-			// Check connection limit
-			n := atomic.AddInt64(&s.activeConnections, 1)
-			if n > s.maxConnections {
-				atomic.AddInt64(&s.activeConnections, -1)
-				logger.Warn("UDP client rejected: limit reached")
-				return
-			}
-
-			s.udpClientsMu.Lock()
-			s.udpClients[clientKey] = &udpClient{
-				tunnel:     tunnel,
-				addr:       addr,
-				createdAt:  time.Now(),
-				lastActive: time.Now(),
-			}
-			s.udpClientsMu.Unlock()
-		}
 		return
 	}
 
@@ -411,7 +439,7 @@ func (s *Server) handleRawUDP(data []byte, addr net.Addr) {
 			return
 		}
 
-		s.forwardData(client.tunnel, d, addr, nil)
+		s.forwardData(client.owner, client.tunnel, d, addr, nil)
 		return
 	}
 
@@ -428,9 +456,14 @@ func (s *Server) handleRawUDP(data []byte, addr net.Addr) {
 			return
 		}
 
-		s.handleCloseFrame(cf)
+		client.owner.handleCloseFrame(cf)
 		if cf.SessionID == 0 {
 			s.udpClientsMu.Lock()
+			if s.udpClients[clientKey] != client {
+				s.udpClientsMu.Unlock()
+				return
+			}
+			client.owner.close()
 			delete(s.udpClients, clientKey)
 			s.udpClientsMu.Unlock()
 			atomic.AddInt64(&s.activeConnections, -1)
@@ -486,12 +519,16 @@ func (s *Server) handleKCPPacket(data []byte, addr net.Addr) {
 	}
 	s.kcpSessionsMu.Unlock()
 
-	ks.kcpConn.Input(data)
+	if ks.addr.String() == addr.String() {
+		ks.kcpConn.Input(data)
+	}
 }
 
 func (s *Server) handleKCPSession(ks *kcpServerSession) {
 	defer s.wg.Done()
 	defer ks.kcpConn.Close()
+	owner := &sessionOwner{}
+	defer owner.close()
 	defer func() {
 		s.kcpSessionsMu.Lock()
 		delete(s.kcpSessions, ks.kcpConn.ConvID())
@@ -520,13 +557,16 @@ func (s *Server) handleKCPSession(ks *kcpServerSession) {
 				logger.Error("Failed to decode KCP data: ", err)
 				continue
 			}
-			s.forwardData(ks.tunnel, d, ks.addr, ks.kcpConn)
+			s.forwardData(owner, ks.tunnel, d, ks.addr, ks.kcpConn)
 		} else if frame.Type == protocol.FrameClose {
 			cf, err := protocol.DecodeClose(frame.Payload)
 			if err != nil {
 				continue
 			}
-			s.handleCloseFrame(cf)
+			owner.handleCloseFrame(cf)
+			if cf.SessionID == 0 {
+				return
+			}
 		}
 	}
 }
@@ -594,6 +634,9 @@ func (s *Server) authenticate(tunnelName, passwd string) (*config.Proxy, byte) {
 }
 
 func (s *Server) processFrames(reader ioReader, writer net.Conn, tunnel *config.Proxy) {
+	owner := &sessionOwner{}
+	defer owner.close()
+	defer context.AfterFunc(s.ctx, owner.close)()
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -614,14 +657,14 @@ func (s *Server) processFrames(reader ioReader, writer net.Conn, tunnel *config.
 				logger.Error("Failed to decode data: ", err)
 				continue
 			}
-			s.forwardData(tunnel, d, nil, writer)
+			s.forwardData(owner, tunnel, d, nil, writer)
 
 		case protocol.FrameClose:
 			cf, err := protocol.DecodeClose(frame.Payload)
 			if err != nil {
 				continue
 			}
-			s.handleCloseFrame(cf)
+			owner.handleCloseFrame(cf)
 			if cf.SessionID == 0 {
 				return
 			}
@@ -632,7 +675,7 @@ func (s *Server) processFrames(reader ioReader, writer net.Conn, tunnel *config.
 	}
 }
 
-func (s *Server) forwardData(tunnel *config.Proxy, d *protocol.Data, clientAddr net.Addr, clientConn net.Conn) {
+func (s *Server) forwardData(owner *sessionOwner, tunnel *config.Proxy, d *protocol.Data, clientAddr net.Addr, clientConn net.Conn) {
 	if tunnel.AllowProtocol == "udp" && d.InnerProto != protocol.InnerProtoUDP {
 		return
 	}
@@ -640,18 +683,25 @@ func (s *Server) forwardData(tunnel *config.Proxy, d *protocol.Data, clientAddr 
 		return
 	}
 
-	s.sessionsMu.Lock()
-	ss, ok := s.sessions[d.SessionID]
+	if d.SessionID == 0 {
+		return
+	}
+	owner.Lock()
+	ss, ok := owner.sessions[d.SessionID]
+	closed := owner.closed
+	owner.Unlock()
+	if closed || (ok && ss.innerProto != d.InnerProto) {
+		return
+	}
 	if !ok {
 		svcConn, err := s.getServiceConn(tunnel, d.InnerProto)
 		if err != nil {
 			logger.Error("[", tunnel.Name, "] Failed to connect to ", tunnel.ServiceTarget, ": ", err)
-			s.sessionsMu.Unlock()
 			s.sendClose(clientConn, clientAddr, d.SessionID, protocol.CloseTargetUnreachable)
 			return
 		}
 
-		ss = &sessionState{
+		ss = &sessionState{owner: owner,
 			sessionID:  d.SessionID,
 			tunnelName: tunnel.Name,
 			clientAddr: clientAddr,
@@ -659,7 +709,17 @@ func (s *Server) forwardData(tunnel *config.Proxy, d *protocol.Data, clientAddr 
 			svcConn:    svcConn,
 			innerProto: d.InnerProto,
 		}
-		s.sessions[d.SessionID] = ss
+		owner.Lock()
+		if owner.closed || s.ctx.Err() != nil {
+			owner.Unlock()
+			svcConn.Close()
+			return
+		}
+		if owner.sessions == nil {
+			owner.sessions = make(map[uint32]*sessionState)
+		}
+		owner.sessions[d.SessionID] = ss
+		owner.Unlock()
 
 		transportName := "UDP"
 		if clientConn != nil && clientAddr == nil {
@@ -677,17 +737,13 @@ func (s *Server) forwardData(tunnel *config.Proxy, d *protocol.Data, clientAddr 
 		s.wg.Add(1)
 		go s.readFromService(ss)
 	}
-	s.sessionsMu.Unlock()
-
-	if ss.svcConn != nil && len(d.InnerPayload) > 0 {
+	if len(d.InnerPayload) > 0 || d.InnerProto == protocol.InnerProtoUDP {
 		if _, err := ss.svcConn.Write(d.InnerPayload); err != nil {
 			logger.Error("[", tunnel.Name, "] Write to ", tunnel.ServiceTarget, " failed: ", err)
 
-			// Send close frame and clean up session
-			s.sendClose(clientConn, clientAddr, d.SessionID, protocol.CloseTargetUnreachable)
-			s.sessionsMu.Lock()
-			delete(s.sessions, d.SessionID)
-			s.sessionsMu.Unlock()
+			if owner.remove(ss) {
+				s.sendClose(clientConn, clientAddr, d.SessionID, protocol.CloseTargetUnreachable)
+			}
 			if ss.svcConn != nil {
 				ss.svcConn.Close()
 			}
@@ -699,15 +755,17 @@ func (s *Server) forwardData(tunnel *config.Proxy, d *protocol.Data, clientAddr 
 func (s *Server) readFromService(ss *sessionState) {
 	defer s.wg.Done()
 	defer func() {
-		s.sessionsMu.Lock()
-		delete(s.sessions, ss.sessionID)
-		s.sessionsMu.Unlock()
-		if ss.svcConn != nil {
-			ss.svcConn.Close()
+		ss.svcConn.Close()
+		if ss.owner.remove(ss) && s.ctx.Err() == nil {
+			s.sendClose(ss.clientConn, ss.clientAddr, ss.sessionID, protocol.CloseNormal)
 		}
 	}()
-
-	buf := make([]byte, 65535)
+	maxChunk := protocol.MaxFramePayloadSize - 5
+	size := maxChunk
+	if ss.innerProto == protocol.InnerProtoUDP {
+		size = 65535
+	}
+	buf := make([]byte, size)
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -720,89 +778,39 @@ func (s *Server) readFromService(ss *sessionState) {
 			return
 		}
 
-		payload := buf[:n]
-		maxChunk := protocol.MaxFramePayloadSize - 5 // subtract Data header (sessionID + proto)
-
-		if ss.clientAddr != nil {
-			// UDP datagram path: datagrams are atomic and cannot be split.
-			// Drop oversized datagrams instead of chunking.
-			if len(payload) > maxChunk {
-				logger.Warn("[", ss.tunnelName, "] Dropping oversized UDP datagram (", len(payload), " bytes, limit ", maxChunk, ")")
-				continue
-			}
-
-			data := &protocol.Data{
-				SessionID:    ss.sessionID,
-				InnerProto:   ss.innerProto,
-				InnerPayload: payload,
-			}
-			frame := &protocol.Frame{
-				Type:    protocol.FrameData,
-				Payload: protocol.EncodeData(data),
-			}
-			if _, err := s.udpConn.WriteTo(protocol.EncodeFrame(frame), ss.clientAddr); err != nil {
-				logger.Debug("UDP write to client failed: ", err)
-			}
+		if n > maxChunk {
 			continue
 		}
-
-		// TCP/KCP stream path: chunk large data into multiple frames
-		for len(payload) > 0 {
-			chunkSize := len(payload)
-			if chunkSize > maxChunk {
-				chunkSize = maxChunk
-			}
-
-			data := &protocol.Data{
-				SessionID:    ss.sessionID,
-				InnerProto:   ss.innerProto,
-				InnerPayload: payload[:chunkSize],
-			}
-
-			frame := &protocol.Frame{
-				Type:    protocol.FrameData,
-				Payload: protocol.EncodeData(data),
-			}
-
+		frame := &protocol.Frame{Type: protocol.FrameData, Payload: protocol.EncodeData(&protocol.Data{SessionID: ss.sessionID, InnerProto: ss.innerProto, InnerPayload: buf[:n]})}
+		if ss.clientConn != nil {
 			if err := protocol.WriteFrame(ss.clientConn, frame); err != nil {
 				return
 			}
-
-			payload = payload[chunkSize:]
+		} else if _, err := s.udpConn.WriteTo(protocol.EncodeFrame(frame), ss.clientAddr); err != nil {
+			logger.Debug("UDP write to client failed: ", err)
 		}
 	}
 }
 
 func (s *Server) getServiceConn(tunnel *config.Proxy, innerProto byte) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: 10 * time.Second}
 	switch innerProto {
 	case protocol.InnerProtoUDP:
-		return net.Dial("udp", tunnel.ServiceTarget)
+		return dialer.DialContext(s.ctx, "udp", tunnel.ServiceTarget)
 	case protocol.InnerProtoTCP:
-		return net.Dial("tcp", tunnel.ServiceTarget)
+		return dialer.DialContext(s.ctx, "tcp", tunnel.ServiceTarget)
 	default:
 		return nil, fmt.Errorf("unknown inner protocol: %d", innerProto)
 	}
 }
 
-func (s *Server) handleCloseFrame(cf *protocol.CloseFrame) {
-	s.sessionsMu.Lock()
-	defer s.sessionsMu.Unlock()
-
-	if ss, ok := s.sessions[cf.SessionID]; ok {
-		if ss.svcConn != nil {
-			ss.svcConn.Close()
-		}
-		delete(s.sessions, cf.SessionID)
-		reasonName := "Normal"
-		switch cf.Reason {
-		case protocol.CloseTimeout:
-			reasonName = "Timeout"
-		case protocol.CloseTargetUnreachable:
-			reasonName = "Target Unreachable"
-		case protocol.CloseProtocolError:
-			reasonName = "Protocol Error"
-		}
-		logger.Info("[", ss.tunnelName, "] Session closed | id=0x", fmt.Sprintf("%08X", cf.SessionID), " | reason=", reasonName)
+func (o *sessionOwner) handleCloseFrame(cf *protocol.CloseFrame) {
+	o.Lock()
+	ss := o.sessions[cf.SessionID]
+	delete(o.sessions, cf.SessionID)
+	o.Unlock()
+	if ss != nil {
+		ss.svcConn.Close()
 	}
 }
 
@@ -840,6 +848,7 @@ func (s *Server) cleanupIdleClients() {
 			for key, client := range s.udpClients {
 				if now.Sub(client.lastActive) > idleTimeout {
 					delete(s.udpClients, key)
+					client.owner.close()
 					atomic.AddInt64(&s.activeConnections, -1)
 					logger.Debug("Cleaned up idle UDP client: ", key)
 				}
